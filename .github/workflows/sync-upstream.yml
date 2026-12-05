@@ -39,12 +39,11 @@ jobs:
         with:
           ref: ${{ env.BRANCH }}
           fetch-depth: 0
-          # GITHUB_TOKEN cannot push commits that touch .github/workflows.
-          # Set SYNC_TOKEN (a PAT with workflow scope) to avoid sync failures in that case.
-          token: ${{ secrets.SYNC_TOKEN || github.token }}
 
       - name: Sync with upstream
         id: sync
+        env:
+          SYNC_DEPLOY_KEY: ${{ secrets.SYNC_DEPLOY_KEY }}
         run: |
           git remote add upstream "$UPSTREAM"
           git fetch upstream "$BRANCH" --tags --force
@@ -59,13 +58,26 @@ jobs:
           after=$(git rev-parse HEAD)
           echo "sha=$after" >> "$GITHUB_OUTPUT"
           if [ "$before" != "$after" ]; then
-            git push --force-with-lease="$BRANCH:$before" origin "HEAD:$BRANCH"
+            push_remote=origin
+            if [ -n "$SYNC_DEPLOY_KEY" ]; then
+              ssh_dir=$(mktemp -d)
+              trap 'rm -r -- "$ssh_dir"' EXIT
+              printf '%s\n' "$SYNC_DEPLOY_KEY" > "$ssh_dir/key"
+              chmod 600 "$ssh_dir/key"
+              # GitHub's published ED25519 host key (https://api.github.com/meta).
+              printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$ssh_dir/known_hosts"
+              export GIT_SSH_COMMAND="ssh -i \"$ssh_dir/key\" -o IdentitiesOnly=yes -o UserKnownHostsFile=\"$ssh_dir/known_hosts\" -o StrictHostKeyChecking=yes"
+              push_remote="git@github.com:$GITHUB_REPOSITORY.git"
+            fi
+            unset SYNC_DEPLOY_KEY
+            git push --force-with-lease="$BRANCH:$before" "$push_remote" "HEAD:$BRANCH"
             echo "changed=true" >> "$GITHUB_OUTPUT"
             echo "Synced $before -> $after" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "Already up to date ($after)" >> "$GITHUB_STEP_SUMMARY"
           fi
+          # Use checkout's GITHUB_TOKEN for tags so they don't trigger upstream release jobs.
           # --force: upstream may move or recreate tags when it rewrites history.
           git push origin --tags --force
 
