@@ -1,7 +1,9 @@
 name: Sync upstream
 
-# Keeps master as a pure mirror of upstream (following force-pushes); this branch only holds this workflow.
-# When upstream has new commits, builds master here and publishes a GitHub release.
+# Builds upstream master and publishes it as a GitHub release when that commit has no release yet.
+# Upstream is only ever read. Do not mirror its branches or tags here: upstream rewrites history and
+# edits its own workflow files, and GITHUB_TOKEN is not allowed to push either kind of change reliably.
+# The releases are the only state, so a failed build is retried on the next run.
 # The build is trimmed by .github/scripts: 64-bit Unix side only (32-bit games run via WoW64),
 # no NVIDIA libraries, and no arm64-only submodules.
 
@@ -24,68 +26,50 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  UPSTREAM: https://github.com/GloriousEggroll/proton-ge-custom.git
+  UPSTREAM: GloriousEggroll/proton-ge-custom
   BRANCH: master
 
 jobs:
-  sync:
+  check:
     runs-on: ubuntu-latest
     outputs:
-      changed: ${{ steps.sync.outputs.changed }}
-      sha: ${{ steps.sync.outputs.sha }}
+      build: ${{ steps.check.outputs.build }}
+      sha: ${{ steps.check.outputs.sha }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ env.BRANCH }}
-          fetch-depth: 0
+      - name: Keep the schedule enabled
+        # GitHub disables schedules in public repos after 60 days without repository activity.
+        run: gh workflow enable sync-upstream.yml
 
-      - name: Sync with upstream
-        id: sync
+      - name: Compare upstream with our releases
+        id: check
         env:
-          SYNC_DEPLOY_KEY: ${{ secrets.SYNC_DEPLOY_KEY }}
+          FORCE: ${{ inputs.force_build }}
         run: |
-          git remote add upstream "$UPSTREAM"
-          git fetch upstream "$BRANCH" --tags --force
-          before=$(git rev-parse HEAD)
-          if git merge-base --is-ancestor HEAD "upstream/$BRANCH"; then
-            git merge --ff-only "upstream/$BRANCH"
-          else
-            # Upstream rewrote history; master is a mirror, so follow it.
-            echo "::warning::Upstream history was rewritten; resetting $BRANCH to upstream/$BRANCH (was $before)"
-            git reset --hard "upstream/$BRANCH"
-          fi
-          after=$(git rev-parse HEAD)
-          echo "sha=$after" >> "$GITHUB_OUTPUT"
-          if [ "$before" != "$after" ]; then
-            push_remote=origin
-            if [ -n "$SYNC_DEPLOY_KEY" ]; then
-              ssh_dir=$(mktemp -d)
-              trap 'rm -r -- "$ssh_dir"' EXIT
-              printf '%s\n' "$SYNC_DEPLOY_KEY" > "$ssh_dir/key"
-              chmod 600 "$ssh_dir/key"
-              # GitHub's published ED25519 host key (https://api.github.com/meta).
-              printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$ssh_dir/known_hosts"
-              export GIT_SSH_COMMAND="ssh -i \"$ssh_dir/key\" -o IdentitiesOnly=yes -o UserKnownHostsFile=\"$ssh_dir/known_hosts\" -o StrictHostKeyChecking=yes"
-              push_remote="git@github.com:$GITHUB_REPOSITORY.git"
+          sha=$(gh api "repos/$UPSTREAM/commits/$BRANCH" --jq .sha)
+          # Release tags end in -g<abbreviated upstream commit>-wow64.
+          tags=$(gh release list --limit 1000 --json tagName --jq '.[].tagName')
+          build=true
+          while read -r tag; do
+            [[ $tag =~ -g([0-9a-f]{7,40})-wow64$ ]] || continue
+            if [[ $sha == "${BASH_REMATCH[1]}"* ]]; then
+              echo "$sha is already released as $tag" | tee -a "$GITHUB_STEP_SUMMARY"
+              build=false
+              break
             fi
-            unset SYNC_DEPLOY_KEY
-            git push --force-with-lease="$BRANCH:$before" "$push_remote" "HEAD:$BRANCH"
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            echo "Synced $before -> $after" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "Already up to date ($after)" >> "$GITHUB_STEP_SUMMARY"
-          fi
-          # Use checkout's GITHUB_TOKEN for tags so they don't trigger upstream release jobs.
-          # --force: upstream may move or recreate tags when it rewrites history.
-          git push origin --tags --force
-
+          done <<< "$tags"
+          if [ "$FORCE" = true ]; then build=true; fi
+          echo "Upstream $BRANCH is at $sha, build: $build" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
 
   build:
-    needs: sync
-    if: needs.sync.outputs.changed == 'true' || inputs.force_build
-    runs-on: ubuntu-latest
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    # Same image as upstream's own builds; ubuntu-latest changes underneath us.
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
       - name: Free disk space
@@ -120,10 +104,11 @@ jobs:
           restore-keys: |
             ccache-proton-wow64-
 
-      - name: Checkout
+      - name: Checkout upstream
         uses: actions/checkout@v6
         with:
-          ref: ${{ needs.sync.outputs.sha }}
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.check.outputs.sha }}
           fetch-depth: 0
           fetch-tags: true
           submodules: false
@@ -137,8 +122,9 @@ jobs:
 
       - name: Version
         id: version
-        # Ignore our own release tags (*-wow64), or names snowball off the previous release.
-        run: echo "name=$(git describe --long --tags --exclude '*-wow64')-wow64" >> "$GITHUB_OUTPUT"
+        run: |
+          name="$(git describe --long --tags)-wow64"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
 
       - name: Patch
         run: |
@@ -185,9 +171,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NAME: ${{ steps.version.outputs.name }}
-          SHA: ${{ needs.sync.outputs.sha }}
+          SHA: ${{ needs.check.outputs.sha }}
+        # The upstream commit is not in this repo, so the tag points at the CI commit that built it.
         run: |
           gh release create "$NAME" "$NAME.tar.gz" "$NAME.sha512sum" \
-            --repo "$GITHUB_REPOSITORY" --target "$SHA" --latest \
-            --title "$NAME" --notes "Automated build of upstream master @ $SHA" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "$NAME" --notes "Automated build of $UPSTREAM@$SHA" \
             || gh release upload "$NAME" "$NAME.tar.gz" "$NAME.sha512sum" --repo "$GITHUB_REPOSITORY" --clobber
