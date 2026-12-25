@@ -46,7 +46,7 @@ jobs:
           SYNC_DEPLOY_KEY: ${{ secrets.SYNC_DEPLOY_KEY }}
         run: |
           git remote add upstream "$UPSTREAM"
-          git fetch upstream "$BRANCH" --tags --force
+          git fetch upstream "$BRANCH"
           before=$(git rev-parse HEAD)
           if git merge-base --is-ancestor HEAD "upstream/$BRANCH"; then
             git merge --ff-only "upstream/$BRANCH"
@@ -77,10 +77,6 @@ jobs:
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "Already up to date ($after)" >> "$GITHUB_STEP_SUMMARY"
           fi
-          # Use checkout's GITHUB_TOKEN for tags so they don't trigger upstream release jobs.
-          # --force: upstream may move or recreate tags when it rewrites history.
-          git push origin --tags --force
-
 
   build:
     needs: sync
@@ -137,8 +133,15 @@ jobs:
 
       - name: Version
         id: version
+        # Read upstream's tags directly instead of mirroring them to this repo: GITHUB_TOKEN may not
+        # push tags whose workflow files differ from ours, and pushing them with the deploy key
+        # would trigger upstream's release.yml here.
+        # --force: upstream may move or recreate tags when it rewrites history.
         # Ignore our own release tags (*-wow64), or names snowball off the previous release.
-        run: echo "name=$(git describe --long --tags --exclude '*-wow64')-wow64" >> "$GITHUB_OUTPUT"
+        run: |
+          git fetch --force "$UPSTREAM" 'refs/tags/*:refs/tags/*'
+          name="$(git describe --long --tags --exclude '*-wow64')-wow64"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
 
       - name: Patch
         run: |
