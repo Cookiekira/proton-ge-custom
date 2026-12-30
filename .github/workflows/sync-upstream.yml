@@ -42,11 +42,30 @@ jobs:
 
       - name: Sync with upstream
         id: sync
+        shell: bash
         env:
           SYNC_DEPLOY_KEY: ${{ secrets.SYNC_DEPLOY_KEY }}
+          TMP_BRANCHES: sync-upstream-tmp
         run: |
+          if [ -z "$SYNC_DEPLOY_KEY" ]; then
+            echo "::error::Set the SYNC_DEPLOY_KEY secret to a deploy key with write access."
+            exit 1
+          fi
+          ssh_dir=$(mktemp -d)
+          trap 'rm -r -- "$ssh_dir"' EXIT
+          printf '%s\n' "$SYNC_DEPLOY_KEY" > "$ssh_dir/key"
+          unset SYNC_DEPLOY_KEY
+          chmod 600 "$ssh_dir/key"
+          # GitHub's published ED25519 host key (https://api.github.com/meta).
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$ssh_dir/known_hosts"
+          deploy_push() {
+            GIT_SSH_COMMAND="ssh -i \"$ssh_dir/key\" -o IdentitiesOnly=yes -o UserKnownHostsFile=\"$ssh_dir/known_hosts\" -o StrictHostKeyChecking=yes" \
+              git push --atomic "git@github.com:$GITHUB_REPOSITORY.git" "$@"
+          }
+
           git remote add upstream "$UPSTREAM"
-          git fetch upstream "$BRANCH" --tags --force
+          # Upstream's tags go to their own namespace, apart from this repo's tags that checkout fetched.
+          git fetch --no-tags upstream "+refs/heads/$BRANCH:refs/remotes/upstream/$BRANCH" '+refs/tags/*:refs/upstream-tags/*'
           before=$(git rev-parse HEAD)
           if git merge-base --is-ancestor HEAD "upstream/$BRANCH"; then
             git merge --ff-only "upstream/$BRANCH"
@@ -57,29 +76,56 @@ jobs:
           fi
           after=$(git rev-parse HEAD)
           echo "sha=$after" >> "$GITHUB_OUTPUT"
-          if [ "$before" != "$after" ]; then
-            push_remote=origin
-            if [ -n "$SYNC_DEPLOY_KEY" ]; then
-              ssh_dir=$(mktemp -d)
-              trap 'rm -r -- "$ssh_dir"' EXIT
-              printf '%s\n' "$SYNC_DEPLOY_KEY" > "$ssh_dir/key"
-              chmod 600 "$ssh_dir/key"
-              # GitHub's published ED25519 host key (https://api.github.com/meta).
-              printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$ssh_dir/known_hosts"
-              export GIT_SSH_COMMAND="ssh -i \"$ssh_dir/key\" -o IdentitiesOnly=yes -o UserKnownHostsFile=\"$ssh_dir/known_hosts\" -o StrictHostKeyChecking=yes"
-              push_remote="git@github.com:$GITHUB_REPOSITORY.git"
+
+          # Tags go through checkout's GITHUB_TOKEN, because its pushes never trigger workflows such as
+          # upstream's release.yml. GITHUB_TOKEN can't get the `workflows` permission, so GitHub only
+          # accepts a ref from it if each of its workflow files also exists, same path and contents, on
+          # some branch. GE-Proton11-19 failed that once upstream changed release.yml on master. A
+          # temporary branch at each tag's commit, pushed with the deploy key, satisfies the rule.
+          # Each listing is captured first: a failure inside < <(...) would not stop the script.
+          ours_list=$(git ls-remote --tags origin)
+          upstream_list=$(git for-each-ref --format='%(objectname) %(refname)' refs/upstream-tags)
+          declare -A ours
+          while read -r sha ref; do ours[$ref]=$sha; done <<< "$ours_list"
+          tag_args=()
+          tmp_args=()
+          tmp_refs=()
+          while read -r sha ref; do
+            tag=refs/tags/${ref#refs/upstream-tags/}
+            [ "${ours[$tag]:-}" = "$sha" ] && continue
+            tmp=refs/heads/$TMP_BRANCHES/${ref#refs/upstream-tags/}
+            # Lease on what this repo had: upstream may move or recreate tags when it rewrites history.
+            tag_args+=("--force-with-lease=$tag:${ours[$tag]:-}" "$ref:$tag")
+            tmp_args+=("+$(git rev-parse "$ref^{commit}"):$tmp")
+            tmp_refs+=(":$tmp")
+          done <<< "$upstream_list"
+          if [ ${#tag_args[@]} -gt 0 ]; then
+            deploy_push "${tmp_args[@]}"
+            if ! git push --atomic origin "${tag_args[@]}"; then
+              deploy_push "${tmp_refs[@]}"
+              exit 1
             fi
-            unset SYNC_DEPLOY_KEY
-            git push --force-with-lease="$BRANCH:$before" "$push_remote" "HEAD:$BRANCH"
+          fi
+
+          # Master goes after its tags, so if the tags fail, the next run still sees the change and builds it.
+          # The same push deletes the temporary branches, including any left by a cancelled run.
+          final_args=()
+          if [ "$before" != "$after" ]; then
+            final_args+=("--force-with-lease=refs/heads/$BRANCH:$before" "$after:refs/heads/$BRANCH")
+          fi
+          tmp_list=$(git ls-remote --heads origin "refs/heads/$TMP_BRANCHES/*")
+          while read -r _ ref; do [ -n "$ref" ] && final_args+=(":$ref"); done <<< "$tmp_list"
+          if [ ${#final_args[@]} -gt 0 ]; then
+            deploy_push "${final_args[@]}"
+          fi
+
+          if [ "$before" != "$after" ]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
             echo "Synced $before -> $after" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "Already up to date ($after)" >> "$GITHUB_STEP_SUMMARY"
           fi
-          # Use checkout's GITHUB_TOKEN for tags so they don't trigger upstream release jobs.
-          # --force: upstream may move or recreate tags when it rewrites history.
-          git push origin --tags --force
 
 
   build:
